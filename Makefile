@@ -14,6 +14,10 @@ CONTEXT_SRC = parser_context.c
 CONTEXT_HDR = parser_context.h
 CODEGEN_SRC = code_generator.c
 CODEGEN_HDR = code_generator.h
+ASMGEN_SRC = geradorAssembly.c
+ASMGEN_HDR = geradorAssembly.h
+BINGEN_SRC = geradorBinario.c
+BINGEN_HDR = geradorBinario.h
 
 # Arquivos gerados
 LEX_GEN = lex.yy.c
@@ -23,6 +27,8 @@ YACC_GEN_H = cminus.tab.h
 # Arquivos objeto
 CONTEXT_OBJ = parser_context.o
 CODEGEN_OBJ = code_generator.o
+ASMGEN_OBJ = geradorAssembly.o
+BINGEN_OBJ = geradorBinario.o
 LEX_OBJ = lex.yy.o
 YACC_OBJ = cminus.tab.o
 
@@ -102,23 +108,32 @@ $(CONTEXT_OBJ): $(CONTEXT_SRC) $(CONTEXT_HDR)
 $(CODEGEN_OBJ): $(CODEGEN_SRC) $(CODEGEN_HDR) $(YACC_GEN_H) $(CONTEXT_HDR)
 	$(CC) $(CFLAGS) -c $(CODEGEN_SRC) -o $(CODEGEN_OBJ)
 
+# Compila geradorAssembly.c
+$(ASMGEN_OBJ): $(ASMGEN_SRC) $(ASMGEN_HDR) kernel_intrinsecos.h
+	$(CC) $(CFLAGS) -c $(ASMGEN_SRC) -o $(ASMGEN_OBJ)
+
+# Compila geradorBinario.c
+$(BINGEN_OBJ): $(BINGEN_SRC) $(BINGEN_HDR)
+	$(CC) $(CFLAGS) -c $(BINGEN_SRC) -o $(BINGEN_OBJ)
+
 # Compila o analisador léxico
 $(LEX_OBJ): $(LEX_GEN)
 	$(CC) $(CFLAGS) -c $(LEX_GEN) -o $(LEX_OBJ)
 
 # Compila o analisador sintático
-$(YACC_OBJ): $(YACC_GEN_C) $(YACC_GEN_H) $(CONTEXT_HDR)
+$(YACC_OBJ): $(YACC_GEN_C) $(YACC_GEN_H) $(CONTEXT_HDR) kernel_intrinsecos.h
 	$(CC) $(CFLAGS) -c $(YACC_GEN_C) -o $(YACC_OBJ)
 
 # Compila o executável final
-$(TARGET): $(LEX_OBJ) $(YACC_OBJ) $(CONTEXT_OBJ) $(CODEGEN_OBJ)
-	$(CC) $(CFLAGS) -o $(TARGET) $(LEX_OBJ) $(YACC_OBJ) $(CONTEXT_OBJ) $(CODEGEN_OBJ)
+$(TARGET): $(LEX_OBJ) $(YACC_OBJ) $(CONTEXT_OBJ) $(CODEGEN_OBJ) $(ASMGEN_OBJ) $(BINGEN_OBJ)
+	$(CC) $(CFLAGS) -o $(TARGET) $(LEX_OBJ) $(YACC_OBJ) $(CONTEXT_OBJ) $(CODEGEN_OBJ) $(ASMGEN_OBJ) $(BINGEN_OBJ)
 
 # Limpa arquivos gerados
 clean:
 	rm -f $(LEX_GEN) $(YACC_GEN_C) $(YACC_GEN_H) $(TARGET)
-	rm -f $(CONTEXT_OBJ) $(CODEGEN_OBJ) $(YACC_OBJ) $(LEX_OBJ)
+	rm -f $(CONTEXT_OBJ) $(CODEGEN_OBJ) $(ASMGEN_OBJ) $(BINGEN_OBJ) $(YACC_OBJ) $(LEX_OBJ)
 	rm -f *.exe *.o
+	rm -f codigo_intermediario.txt assembly_customizado.txt codigo_binario.txt
 	rm -f ast.dot ast_*.dot ast.png ast_*.png ast.svg ast_*.svg
 
 # Limpa arquivos de contexto gerados automaticamente
@@ -163,6 +178,7 @@ info:
 	@echo "  Parser:        $(YACC_SRC)"
 	@echo "  Contexto:      $(CONTEXT_SRC), $(CONTEXT_HDR)"
 	@echo "  Gerador Código: $(CODEGEN_SRC), $(CODEGEN_HDR)"
+	@echo "  Gerador Assembly: $(ASMGEN_SRC) $(ASMGEN_HDR)"
 	@echo ""
 	@echo "Ferramentas:"
 	@echo "  Compilador C: $(CC)"

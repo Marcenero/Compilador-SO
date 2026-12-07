@@ -7,6 +7,6 @@
 typedef struct treeNode TreeNode;
 
 /* Função principal de geração de código intermediário */
-void codeGen(TreeNode* syntaxTree);
+int codeGen(TreeNode* syntaxTree);
 
 #endif

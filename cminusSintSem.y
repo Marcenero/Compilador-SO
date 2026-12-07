@@ -2,17 +2,36 @@
     #include <stdio.h>
     #include <stdlib.h>
     #include <string.h>
+    #include <inttypes.h>
     #include "parser_context.h"
     #include "code_generator.h"
+    #include "geradorAssembly.h"
+    #include "geradorBinario.h"
+    #include "kernel_intrinsecos.h"
 
     extern int yylex(void);
     /* extern int yyparse(void); */
     extern FILE *yyin;
     extern int yylineno;
     extern char *yytext;
+    extern int erro_lexico;
 
     void yyerror(ParserContext *ctx, const char *s);
 
+    static void validarRetorno(ParserContext *ctx, TipoVar tipo) {
+        Escopo *global = ctx->escopo_atual;
+        while (global && global->pai)
+            global = global->pai;
+        for (Simbolo *s = global ? global->simbolos : NULL; s; s = s->prox)
+            if (s->kind == KIND_FUNC && strcmp(s->nome, ctx->funcao_atual) == 0) {
+                if (s->tipo != tipo && tipo != TYPE_ERROR) {
+                    fprintf(stderr, "ERRO SEMANTICO: retorno incompativel com '%s' - LINHA: %d\n",
+                            s->nome, yylineno);
+                    ctx->has_errors = 1;
+                }
+                return;
+            }
+    }
 #ifdef _WIN32
 #define STRTOK_REENTRANT(str, delim, saveptr) strtok_s((str), (delim), (saveptr))
 #else
@@ -54,45 +73,13 @@
 %}
 
 %expect 1
-%error-verbose
+%define parse.error verbose
 
 %parse-param {ParserContext *ctx}
 
 %code requires {
+    #include <stdint.h>
     #include "parser_context.h"
-
-    /* ===== TIPOS DE DADOS ===== */
-    typedef enum {
-        TYPE_INT,
-        TYPE_VOID,
-        TYPE_INT_ARRAY,
-        TYPE_ERROR
-    } TipoVar;
-
-    typedef enum {
-        KIND_VAR,
-        KIND_ARRAY,
-        KIND_FUNC
-    } TipoSimbolo;
-
-    typedef struct Simbolo {
-        char *nome;
-        TipoVar tipo;
-        TipoSimbolo kind;
-        int tamanho;        /* para arrays */
-        int num_params;     /* para funcoes (mantido por compatibilidade) */
-        TipoVar *param_types; /* tipos dos parametros */
-        int linha;
-        int is_param;           /* 1 se este simbolo é um parâmetro */
-        struct Escopo *def_scope; /* escopo associado (para funções: o escopo do corpo) */
-        struct Simbolo *prox;
-    } Simbolo;
-
-    typedef struct Escopo {
-        Simbolo *simbolos;
-        struct Escopo *pai;
-        struct Escopo *next_all; /* link para lista de todos os escopos */
-    } Escopo;
 
     /* Funcoes da tabela de simbolos */
     void enter_scope_ctx(ParserContext *ctx);
@@ -106,6 +93,17 @@
     TipoVar check_expression_type_ctx(ParserContext *ctx, const char *op, TipoVar t1, TipoVar t2, int linha);
     /* void check_return_type(TipoVar tipo_func, TipoVar tipo_exp, int linha); */
     /* void check_function_call(const char *nome, int num_args, int linha); */
+    static void inicializarCamposTabelaCompleta(Simbolo *s);
+    void set_funcao_atual_ctx(ParserContext *ctx, const char *nome);
+    void reset_funcao_atual_ctx(ParserContext *ctx);
+    int completar_simbolo_tabela_ctx(
+        ParserContext *ctx,
+        Simbolo *s,
+        const char *categoria,
+        int tamanho_mem,
+        int eh_array
+    );
+
 
     /* libera todos os escopos no final */
     void free_all_scopes_ctx(ParserContext *ctx);
@@ -121,8 +119,9 @@
     typedef struct Identifier {
         TipoSimbolo varKind;
         VarAccessK acesso;
+        Simbolo *simbolo;
         union {
-            int val;
+            uint32_t val;
             char *name;
         } attr;
     } Identifier;
@@ -149,7 +148,7 @@
 }
 
 %union {
-    int ival;
+    uint32_t ival;
     char *id;
     TipoVar tipo;
     struct {
@@ -166,7 +165,7 @@
 %token LE LT GT GE EQ NE
 %token ASSIGN SEMI COMMA
 %token LPAREN RPAREN LBRACK RBRACK LBRACE RBRACE
-%token PLUS MINUS TIMES DIVIDE
+%token PLUS MINUS TIMES DIVIDE MOD
 
 /* ===== PRECEDÊNCIA ===== */
 %left PLUS MINUS
@@ -233,6 +232,17 @@ var_declaration :
     {
         /* Análise semântica */
         insert_symbol_ctx(ctx, $2, $1, KIND_VAR, yylineno);
+
+        Simbolo *s = lookup_symbol_current_ctx(ctx, $2);
+
+        if (s) {
+            if (!ctx->escopo_atual->pai) {
+                completar_simbolo_tabela_ctx(ctx, s, "VAR_GLOBAL", 1, 0);
+            }
+            else {
+                completar_simbolo_tabela_ctx(ctx, s, "VAR_LOCAL", 1, 0);
+            }
+        }
         
         /* Construção da AST - padrão correto */
         $$ = newStmtNode($1 == TYPE_INT ? INTEGERK : VOIDK);
@@ -242,6 +252,7 @@ var_declaration :
         $$->child[0] = newVarNode(IDK);
         $$->child[0]->kind.var.attr.name = strdup($2);
         $$->child[0]->kind.var.varKind = KIND_VAR;
+        $$->child[0]->kind.var.simbolo = s;
         $$->child[0]->kind.var.acesso = DECLK;
         $$->child[0]->type = $1;
         $$->child[0]->lineno = yylineno;
@@ -255,8 +266,21 @@ var_declaration :
             fprintf(stderr, "ERRO SEMANTICO: array '%s' nao pode ser void - LINHA: %d\n",
                     $2, yylineno);
             ctx->has_errors = 1;
+        } else if ($4 == 0 || $4 > 256) {
+            fprintf(stderr, "ERRO SEMANTICO: tamanho de vetor invalido - LINHA: %d\n", yylineno);
+            ctx->has_errors = 1;
         } else {
             insert_array_ctx(ctx, $2, $4, yylineno);
+
+            Simbolo *s = lookup_symbol_current_ctx(ctx, $2);
+
+            if (s) {
+                if (!ctx->escopo_atual->pai) {
+                    completar_simbolo_tabela_ctx(ctx, s, "ARRAY_GLOBAL", $4, 1);
+                } else {
+                    completar_simbolo_tabela_ctx(ctx, s, "ARRAY_LOCAL", $4, 1);
+                }
+            }
         }
         
         /* Construção da AST - padrão correto */
@@ -267,6 +291,7 @@ var_declaration :
         $$->child[0] = newVarNode(VECTORK);
         $$->child[0]->kind.var.attr.name = strdup($2);
         $$->child[0]->kind.var.varKind = KIND_ARRAY;
+        $$->child[0]->kind.var.simbolo = lookup_symbol_current_ctx(ctx, $2);
         $$->child[0]->kind.var.acesso = DECLK;
         $$->child[0]->type = $1;
         $$->child[0]->lineno = yylineno;
@@ -298,7 +323,15 @@ fun_declaration :
         /* Análise semântica */
         insert_function_ctx(ctx, $2, $1, yylineno);
         Simbolo *func_sym = lookup_symbol_current_ctx(ctx, $2);
+
+        if (func_sym) {
+            completar_simbolo_tabela_ctx(ctx, func_sym, "FUNC", 0, 0);
+        }
+
+        set_funcao_atual_ctx(ctx, $2);
+
         enter_scope_ctx(ctx);
+
         if (func_sym) {
             func_sym->def_scope = ctx->escopo_atual;
         }
@@ -306,6 +339,7 @@ fun_declaration :
     LPAREN params RPAREN compound_stmt
     {
         leave_scope_ctx(ctx);
+        reset_funcao_atual_ctx(ctx);
         
         /* Construção da AST - padrão correto */
         $$ = newStmtNode($1 == TYPE_INT ? INTEGERK : VOIDK);
@@ -362,8 +396,13 @@ param :
             ctx->has_errors = 1;
         } else {
             insert_symbol_ctx(ctx, $2, $1, KIND_VAR, yylineno);
+            
             Simbolo *p = lookup_symbol_current_ctx(ctx, $2);
-            if (p) p->is_param = 1;
+
+            if (p) {
+                p->is_param = 1;
+                completar_simbolo_tabela_ctx(ctx, p, "PARAM", 1, 0);
+            }
         }
         
         /* Construção da AST - padrão correto */
@@ -373,6 +412,7 @@ param :
         $$->child[0] = newVarNode(IDK);
         $$->child[0]->kind.var.attr.name = strdup($2);
         $$->child[0]->kind.var.varKind = KIND_VAR;
+        $$->child[0]->kind.var.simbolo = lookup_symbol_current_ctx(ctx, $2);
         $$->child[0]->kind.var.acesso = DECLK;
         $$->child[0]->type = $1;
         $$->child[0]->lineno = yylineno;
@@ -389,7 +429,11 @@ param :
         } else {
             insert_symbol_ctx(ctx, $2, TYPE_INT_ARRAY, KIND_ARRAY, yylineno);
             Simbolo *p = lookup_symbol_current_ctx(ctx, $2);
-            if (p) p->is_param = 1;
+
+            if (p) {
+                p->is_param = 1;
+                completar_simbolo_tabela_ctx(ctx, p, "PARAM_ARRAY", 1, 1);
+            }
         }
         
         /* Construção da AST - padrão correto */
@@ -399,6 +443,7 @@ param :
         $$->child[0] = newVarNode(VECTORK);
         $$->child[0]->kind.var.attr.name = strdup($2);
         $$->child[0]->kind.var.varKind = KIND_ARRAY;
+        $$->child[0]->kind.var.simbolo = lookup_symbol_current_ctx(ctx, $2);
         $$->child[0]->kind.var.acesso = DECLK;
         $$->child[0]->type = TYPE_INT_ARRAY;
         $$->child[0]->lineno = yylineno;
@@ -531,12 +576,14 @@ iteration_stmt :
 return_stmt :
     RETURN SEMI
     {
+        validarRetorno(ctx, TYPE_VOID);
         $$ = newStmtNode(RETURNK);
         $$->child[0] = NULL;  /* sem expressão */
         $$->lineno = yylineno;
     }
     | RETURN expression SEMI
     {
+        validarRetorno(ctx, $2->type);
         $$ = newStmtNode(RETURNK);
         $$->child[0] = $2;    /* expressão */
         $$->lineno = yylineno;
@@ -584,6 +631,10 @@ var :
         } else {
             tipo = s->tipo;
             kind = s->kind;
+            if (kind == KIND_FUNC) {
+                fprintf(stderr, "ERRO SEMANTICO: funcao '%s' usada como valor - LINHA: %d\n", $1, yylineno);
+                ctx->has_errors = 1;
+            }
         }
         
         /* Cria nó de variável */
@@ -596,6 +647,7 @@ var :
         }
         $$->kind.var.attr.name = strdup($1);
         $$->kind.var.varKind = kind;
+        $$->kind.var.simbolo = s;
         $$->kind.var.acesso = ACCESSK;
         $$->lineno = yylineno;
         free($1);
@@ -622,6 +674,7 @@ var :
         $$ = newVarNode(VECTORK);
         $$->kind.var.attr.name = strdup($1);
         $$->kind.var.varKind = KIND_ARRAY;
+        $$->kind.var.simbolo = s;
         $$->kind.var.acesso = ACCESSK;
         $$->child[0] = $3;  /* índice */
         $$->type = tipo;
@@ -707,6 +760,7 @@ term :
 /* 25. mulop → * | / */
 mulop : TIMES { $$ = TIMES; } 
       | DIVIDE { $$ = DIVIDE; }
+      | MOD { $$ = MOD; }
       ;
 
 /* 26. factor → ( expression ) | var | call | NUM */
@@ -738,6 +792,42 @@ call :
             ctx->has_errors = 1;
         } else {
             tipo = s->tipo;  /* tipo de retorno da função */
+            TipoVar parametros[16];
+            int n = 0;
+            const IntrinsecoKernel *intrinseco = ctx->ligacaoKernel ? buscarIntrinsecoKernel($1) : NULL;
+            if (strcmp($1, "main") == 0) {
+                fprintf(stderr, "ERRO SEMANTICO: main e ponto de entrada, nao pode ser chamada.\n");
+                ctx->has_errors = 1;
+            } else if (strcmp($1, "output") == 0) {
+                parametros[n++] = TYPE_INT;
+            } else if (intrinseco) {
+                while (n < intrinseco->argumentos)
+                    parametros[n++] = TYPE_INT;
+                if (intrinseco->operacao == K_FASE &&
+                    (!$3 || $3->nodekind != EXPK || $3->kind.exp != CONSTK ||
+                     $3->kind.var.attr.val < 1 || $3->kind.var.attr.val > 8)) {
+                    fprintf(stderr, "ERRO SEMANTICO: kfase exige literal de 1 a 8.\n");
+                    ctx->has_errors = 1;
+                }
+            } else if (s->def_scope) {
+                for (Simbolo *p = s->def_scope->simbolos; p; p = p->prox)
+                    if (p->is_param && n < 16)
+                        parametros[n++] = p->tipo;
+            }
+            /* A lista de símbolos do escopo insere na cabeça. */
+            TreeNode *arg = $3;
+            while (arg && n > 0) {
+                if (arg->type != parametros[--n]) {
+                    fprintf(stderr, "ERRO SEMANTICO: argumento com tipo invalido em '%s' - LINHA: %d\n", $1, yylineno);
+                    ctx->has_errors = 1;
+                    break;
+                }
+                arg = arg->sibling;
+            }
+            if (arg || n) {
+                fprintf(stderr, "ERRO SEMANTICO: quantidade ou tipo de argumentos invalidos em '%s' - LINHA: %d\n", $1, yylineno);
+                ctx->has_errors = 1;
+            }
         }
         
         /* Cria nó de chamada de função */
@@ -931,7 +1021,7 @@ static int printTreeDOT_simplified(DotContext *ctx, TreeNode *tree, int parent_i
                 break;
 
             case CONSTK:
-                snprintf(label, sizeof(label), "%d", tree->kind.var.attr.val);
+                snprintf(label, sizeof(label), "%" PRIu32, tree->kind.var.attr.val);
                 color = "lightpink";
                 shape = "circle";
                 break;
@@ -1092,7 +1182,7 @@ void printTreeSimplified(TreeNode *tree, int indent) {
                 break;
 
             case CONSTK: 
-                printf("%d\n", tree->kind.var.attr.val); 
+                printf("%" PRIu32 "\n", tree->kind.var.attr.val);
                 break;
 
             case IDK: 
@@ -1183,6 +1273,9 @@ void insert_symbol_ctx(ParserContext *ctx, const char *nome, TipoVar tipo, TipoS
     s->prox = ctx->escopo_atual->simbolos;
     s->is_param = 0;
     s->def_scope = NULL;
+
+    inicializarCamposTabelaCompleta(s);
+
     ctx->escopo_atual->simbolos = s;
 }
 
@@ -1203,7 +1296,12 @@ void insert_array_ctx(ParserContext *ctx, const char *nome, int tamanho, int lin
     s->num_params = 0;
     s->param_types = NULL;
     s->linha = linha;
+    s->is_param = 0;
+    s->def_scope = NULL;
     s->prox = ctx->escopo_atual->simbolos;
+
+    inicializarCamposTabelaCompleta(s);
+
     ctx->escopo_atual->simbolos = s;
 }
 
@@ -1224,7 +1322,12 @@ void insert_function_ctx(ParserContext *ctx, const char *nome, TipoVar tipo_reto
     s->num_params = 0;
     s->param_types = NULL;
     s->linha = linha;
+    s->is_param = 0;
+    s->def_scope = NULL;
     s->prox = ctx->escopo_atual->simbolos;
+
+    inicializarCamposTabelaCompleta(s);
+
     ctx->escopo_atual->simbolos = s;
 }
 
@@ -1248,91 +1351,192 @@ TipoVar check_expression_type_ctx(ParserContext *ctx, const char *op, TipoVar t1
     return TYPE_INT;
 }
 
-void ExibirTabelaSimbolos_ctx(ParserContext *ctx) {
-    printf("\n");
-    printf("--------------------------------------------------------------------------------------\n");
-    printf("|                      TABELA DE SIMBOLOS DO COMPILADOR C-MINUS                      |\n");
-    printf("--------------------------------------------------------------------------------------\n");
-    
-    printf("\n%-20s | %-10s | %-8s | %-10s | %-8s | %-6s | %s\n", 
-           "NOME", "TIPO", "CATEGORIA", "ESCOPO", "TAMANHO", "PARAMS", "LINHA");
-    printf("%-20s-%-10s-%-8s-%-10s-%-8s-%-6s---------\n",
-           "--------------------", "----------", "--------", "----------", "--------", "------");
-    
-    /* Conta e armazena ponteiros para todos os escopos */
-    int count = 0;
-    Escopo *e = ctx->lista_escopos;
-    while (e) { count++; e = e->next_all; }
-    if (count == 0) {
-        printf("\n");
+static void inicializarCamposTabelaCompleta(Simbolo *s) {
+    if (!s) return;
+
+    strcpy(s->escopo_nome, "-");
+    strcpy(s->categoria_nome, "-");
+
+    s->endereco = -1;
+    s->tamanho_mem = 0;
+    s->eh_array = 0;
+    s->deslocPilha = -1;
+    s->nomeIR[0] = '\0';
+}
+
+void set_funcao_atual_ctx(ParserContext *ctx, const char *nome) {
+    if (!ctx) return;
+
+    if (!nome || nome[0] == '\0') {
+        strcpy(ctx->funcao_atual, "global");
         return;
     }
-    
+
+    strncpy(ctx->funcao_atual, nome, MAX_CAMPO - 1);
+    ctx->funcao_atual[MAX_CAMPO - 1] = '\0';
+}
+
+void reset_funcao_atual_ctx(ParserContext *ctx) {
+    if (!ctx) return;
+
+    strcpy(ctx->funcao_atual, "global");
+}
+
+int completar_simbolo_tabela_ctx(
+    ParserContext *ctx,
+    Simbolo *s,
+    const char *categoria,
+    int tamanho_mem,
+    int eh_array
+) {
+    if (!ctx || !s) return -1;
+
+    if (tamanho_mem <= 0) {
+        tamanho_mem = 1;
+    }
+
+    strcpy(s->categoria_nome, categoria);
+
+    if (strcmp(categoria, "FUNC") == 0) {
+        strcpy(s->escopo_nome, "global");
+        s->endereco = -1;
+        s->tamanho_mem = 0;
+        s->eh_array = 0;
+        return -1;
+    }
+
+    if (strcmp(categoria, "VAR_GLOBAL") == 0 ||
+        strcmp(categoria, "ARRAY_GLOBAL") == 0) {
+        strcpy(s->escopo_nome, "global");
+    } else {
+        strcpy(s->escopo_nome, ctx->funcao_atual);
+    }
+
+    s->tamanho_mem = tamanho_mem;
+    s->eh_array = eh_array;
+    if (!s->nomeIR[0])
+        snprintf(s->nomeIR, sizeof(s->nomeIR), "%%%d", ctx->proxSimbolo++);
+
+    if (s->endereco >= 0) {
+        return s->endereco;
+    }
+
+    if (ctx->dadosSeparados && eh_array) {
+        fprintf(stderr, "Erro: vetores nao sao suportados com --data-slot.\n");
+        ctx->has_errors = 1;
+        return -1;
+    }
+    if (strcmp(categoria, "ARRAY_LOCAL") == 0)
+        return -1; /* A base será relativa a r60, por ativação. */
+    if (ctx->proxVar + tamanho_mem - 1 > ctx->limiteVar) {
+        fprintf(stderr,
+                "Erro: memoria de dados insuficiente para '%s'. Necessario: %d posicoes. Limite: mem[%d].\n",
+                s->nome,
+                tamanho_mem,
+                ctx->limiteVar);
+
+        ctx->has_errors = 1;
+        return -1;
+    }
+
+    s->endereco = ctx->proxVar;
+    ctx->proxVar += tamanho_mem;
+
+    return s->endereco;
+}
+
+void ExibirTabelaSimbolos_ctx(ParserContext *ctx) {
+    printf("\n");
+    printf("--------------------------------------------------------------------------------------------------------------------------\n");
+    printf("|                                      TABELA DE SIMBOLOS DO COMPILADOR C-MINUS                                          |\n");
+    printf("--------------------------------------------------------------------------------------------------------------------------\n");
+
+    printf("%-20s | %-10s | %-14s | %-12s | %-8s | %-8s | %-7s | %-7s | %-6s\n",
+           "NOME",
+           "TIPO",
+           "CATEGORIA",
+           "ESCOPO",
+           "END",
+           "TAM_MEM",
+           "ARRAY",
+           "PARAM",
+           "LINHA");
+
+    printf("--------------------------------------------------------------------------------------------------------------------------\n");
+
+    int count = 0;
+    Escopo *e = ctx->lista_escopos;
+
+    while (e) {
+        count++;
+        e = e->next_all;
+    }
+
+    if (count == 0) {
+        printf("(tabela vazia)\n");
+        printf("--------------------------------------------------------------------------------------------------------------------------\n");
+        return;
+    }
+
     Escopo **arr = (Escopo**) malloc(count * sizeof(Escopo*));
+
     int i = 0;
     e = ctx->lista_escopos;
-    while (e) { arr[i++] = e; e = e->next_all; }
 
-    /* printf("%-6d | ", computed_params); */
-    
-    /* Imprime do escopo mais antigo (global) para o mais interno,
-       atribuindo escopo_num começando em 0 */
-    int escopo_num = 0;
+    while (e) {
+        arr[i++] = e;
+        e = e->next_all;
+    }
+
     for (int idx = count - 1; idx >= 0; idx--) {
         Simbolo *s = arr[idx]->simbolos;
+
         while (s) {
-            printf("%-20s | ", s->nome);
-            
-            /* Tipo */
+            char endereco_str[16];
+
+            if (s->endereco >= 0) {
+                sprintf(endereco_str, "%d", s->endereco);
+            } else {
+                strcpy(endereco_str, "-");
+            }
+
+            const char *tipo_str = "?";
+
             switch (s->tipo) {
-                case TYPE_INT:        printf("%-10s | ", "int"); break;
-                case TYPE_VOID:       printf("%-10s | ", "void"); break;
-                case TYPE_INT_ARRAY:  printf("%-10s | ", "int[]"); break;
-                case TYPE_ERROR:      printf("%-10s | ", "ERROR"); break;
+                case TYPE_INT:
+                    tipo_str = "int";
+                    break;
+                case TYPE_VOID:
+                    tipo_str = "void";
+                    break;
+                case TYPE_INT_ARRAY:
+                    tipo_str = "int[]";
+                    break;
+                case TYPE_ERROR:
+                    tipo_str = "ERROR";
+                    break;
             }
-            
-            /* Tipo de Símbolo */
-            switch (s->kind) {
-                case KIND_VAR:   printf("%-8s | ", "VAR"); break;
-                case KIND_ARRAY: printf("%-8s | ", "ARRAY"); break;
-                case KIND_FUNC:  printf("%-8s | ", "FUNC"); break;
-            }
-            
-            /* Escopo */
-            printf("%-10d | ", escopo_num);
-            
-            /* Tamanho ou Params */
-            if (s->kind == KIND_ARRAY) {
-                printf("%-8d | ", s->tamanho);
-            } else if (s->kind == KIND_FUNC) {
-                printf("%-8s | ", "-");
-            } else {
-                printf("%-8s | ", "-");
-            }
-            
-            /* Número de parâmetros */
-            if (s->kind == KIND_FUNC) {
-                int computed_params = 0;
-                if (s->def_scope) {
-                    Simbolo *ps = s->def_scope->simbolos;
-                    while (ps) {
-                        if (ps->is_param) computed_params++;
-                        ps = ps->prox;
-                    }
-                }
-                printf("%-6d | ", computed_params);
-            } else {
-                printf("%-6s | ", "-");
-            }
-            
-            printf("%d\n", s->linha);
+
+            printf("%-20s | %-10s | %-14s | %-12s | %-8s | %-8d | %-7s | %-7s | %-6d\n",
+                   s->nome,
+                   tipo_str,
+                   s->categoria_nome,
+                   s->escopo_nome,
+                   endereco_str,
+                   s->tamanho_mem,
+                   s->eh_array ? "sim" : "nao",
+                   s->is_param ? "sim" : "nao",
+                   s->linha);
+
             s = s->prox;
         }
-        escopo_num++;
     }
-    
+
     free(arr);
-    printf("\n");
+
+    printf("--------------------------------------------------------------------------------------------------------------------------\n");
+    printf("Proxima posicao livre para variaveis: mem[%d]\n", ctx->proxVar);
+    printf("--------------------------------------------------------------------------------------------------------------------------\n\n");
 }
 
 void free_all_scopes_ctx(ParserContext *ctx) {
@@ -1485,7 +1689,7 @@ void printTree(TreeNode *tree, int indent) {
                 }
                 printf("\n");
                 break;
-            case CONSTK: printf("Const: %d\n", tree->kind.var.attr.val); break;
+            case CONSTK: printf("Const: %" PRIu32 "\n", tree->kind.var.attr.val); break;
             case IDK: printf("Id: %s\n", tree->kind.var.attr.name); break;
             case ASSIGNK: printf("Assign (=)\n"); break;
             case CALLK: printf("Call: %s()\n", tree->kind.var.attr.name); break;
@@ -1505,10 +1709,80 @@ void printTree(TreeNode *tree, int indent) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1) {
-        yyin = fopen(argv[1], "r");
+    const char *binario = "codigo_binario.txt";
+    if (limparSaidaBinaria(binario)) {
+        fprintf(stderr, "ERRO CLI: nao foi possivel limpar a saida anterior '%s'.\n", binario);
+        return 1;
+    }
+    const char *perfil = "user";
+    const char *arquivo = NULL;
+    const char *ligacao_kernel = NULL;
+    int perfil_informado = 0;
+    int so_exit = 0;
+    int data_slot = -1;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--data-slot") == 0) {
+            if (data_slot != -1 || i + 1 >= argc) {
+                fprintf(stderr, "Erro: informe um unico --data-slot p0|p1.\n");
+                return 1;
+            }
+            const char *slot = argv[++i];
+            if (strcmp(slot, "p0") == 0) data_slot = 0;
+            else if (strcmp(slot, "p1") == 0) data_slot = 1;
+            else { fprintf(stderr, "Erro: slot de dados invalido: %s\n", slot); return 1; }
+        } else if (strcmp(argv[i], "--so-exit") == 0) {
+            if (so_exit) {
+                fprintf(stderr, "Erro: --so-exit repetido.\n");
+                return 1;
+            }
+            so_exit = 1;
+        } else if (strcmp(argv[i], "--kernel-link") == 0) {
+            if (ligacao_kernel || i + 1 >= argc || argv[i+1][0] == '-') {
+                fprintf(stderr, "Erro: informe um unico arquivo --kernel-link.\n");
+                return 1;
+            }
+            ligacao_kernel = argv[++i];
+        } else if (strcmp(argv[i], "--profile") == 0) {
+            if (perfil_informado || i + 1 >= argc) {
+                fprintf(stderr, "Erro: informe um unico --profile user|user-so|kernel-so|bios|kernel.\n");
+                return 1;
+            }
+            perfil = argv[++i];
+            perfil_informado = 1;
+        } else if (argv[i][0] == '-' || arquivo != NULL) {
+            fprintf(stderr, "Erro: argumento inesperado: %s\n", argv[i]);
+            return 1;
+        } else {
+            arquivo = argv[i];
+        }
+    }
+    int perfil_so = strcmp(perfil, "user-so") == 0;
+    int perfil_kernel = strcmp(perfil, "kernel-so") == 0;
+    if (!perfil_so && !perfil_kernel && strcmp(perfil, "user") != 0 && strcmp(perfil, "bios") != 0 &&
+        strcmp(perfil, "kernel") != 0) {
+        fprintf(stderr, "Erro: perfil invalido: %s\n", perfil);
+        return 1;
+    }
+    if (so_exit && !perfil_so && strcmp(perfil, "user") != 0) {
+        fprintf(stderr, "Erro: --so-exit exige perfil user ou user-so.\n");
+        return 1;
+    }
+    if (data_slot != -1 && strcmp(perfil, "user") != 0) {
+        fprintf(stderr, "Erro: --data-slot exige perfil user.\n");
+        return 1;
+    }
+    if (perfil_kernel != (ligacao_kernel != NULL)) {
+        fprintf(stderr, "Erro: --kernel-link e obrigatorio e exclusivo do perfil kernel-so.\n");
+        return 1;
+    }
+    if (!perfil_so && !perfil_kernel && strcmp(perfil, "user") != 0) {
+        fprintf(stderr, "Erro: perfil %s reconhecido, mas geracao C- ainda nao implementada.\n", perfil);
+        return 1;
+    }
+    if (arquivo != NULL) {
+        yyin = fopen(arquivo, "r");
         if (!yyin) {
-            fprintf(stderr, "Erro: nao foi possivel abrir arquivo '%s'\n", argv[1]);
+            fprintf(stderr, "Erro: nao foi possivel abrir arquivo '%s'\n", arquivo);
             return 1;
         }
     } else {
@@ -1523,15 +1797,75 @@ int main(int argc, char **argv) {
         if (yyin != stdin) fclose(yyin);
         return 1;
     }
+    if (perfil_so) {
+        ctx->perfilSO = 1;
+        ctx->topoPilha = 255;
+        ctx->limiteVar = 255;
+        so_exit = 1;
+    }
+    if (perfil_kernel) {
+        ctx->ligacaoKernel = ligacao_kernel;
+        ctx->topoPilha = 255;
+        ctx->limiteVar = 255;
+    }
+    if (data_slot != -1) {
+        ctx->dadosSeparados = 1;
+        ctx->baseArgs = data_slot * 96;
+        ctx->maxArgs = 8;
+        ctx->proxVar = ctx->baseArgs + 8;
+        ctx->limiteVar = ctx->baseArgs + 63;
+        ctx->topoPilha = ctx->baseArgs + 95;
+    }
     
     /* Cria escopo global */
     enter_scope_ctx(ctx);
     
     /* Adiciona funções built-in input e output */
-    insert_symbol_ctx(ctx, "input", TYPE_INT, KIND_FUNC, 0);
-    insert_symbol_ctx(ctx, "output", TYPE_VOID, KIND_FUNC, 0);
+    insert_function_ctx(ctx, "input", TYPE_INT, 0);
+    Simbolo *input_sym = lookup_symbol_current_ctx(ctx, "input");
+    if (input_sym) {
+        completar_simbolo_tabela_ctx(ctx, input_sym, "FUNC", 0, 0);
+    }
+
+    insert_function_ctx(ctx, "output", TYPE_VOID, 0);
+    Simbolo *output_sym = lookup_symbol_current_ctx(ctx, "output");
+    if (output_sym) {
+        completar_simbolo_tabela_ctx(ctx, output_sym, "FUNC", 0, 0);
+    }
+    if (perfil_kernel) {
+        for (const IntrinsecoKernel *i = intrinsecosKernel; i->nome; ++i)
+            insert_function_ctx(ctx, i->nome, i->retorno, 0);
+    }
     
-    yyparse(ctx);
+    if (yyparse(ctx) != 0 || erro_lexico || ferror(yyin))
+        ctx->has_errors = 1;
+    Simbolo *entrada = lookup_symbol_current_ctx(ctx, "main");
+    if (!ctx->has_errors && (!ctx->ast_root || !entrada || entrada->kind != KIND_FUNC)) {
+        fprintf(stderr, "ERRO SEMANTICO: funcao main ausente.\n");
+        ctx->has_errors = 1;
+    }
+    if (!ctx->has_errors && entrada->def_scope) {
+        for (Simbolo *s = entrada->def_scope->simbolos; s; s = s->prox)
+            if (s->is_param) {
+                fprintf(stderr, "ERRO SEMANTICO: main nao recebe argumentos.\n");
+                ctx->has_errors = 1;
+                break;
+            }
+    }
+    if (!ctx->has_errors && perfil_kernel) {
+        Simbolo *retomar = lookup_symbol_current_ctx(ctx, "retomar");
+        if (!retomar || retomar->kind != KIND_FUNC || retomar->tipo != TYPE_VOID || !retomar->def_scope) {
+            fprintf(stderr, "ERRO SEMANTICO: kernel-so exige void retomar(void).\n");
+            ctx->has_errors = 1;
+        } else {
+            for (Simbolo *s = retomar->def_scope->simbolos; s; s = s->prox)
+                if (s->is_param) {
+                    fprintf(stderr, "ERRO SEMANTICO: retomar nao recebe argumentos.\n");
+                    ctx->has_errors = 1;
+                    break;
+                }
+        }
+    }
     
     ExibirTabelaSimbolos_ctx(ctx);
 
@@ -1541,13 +1875,18 @@ int main(int argc, char **argv) {
         printf("================================================================================\n");
         printf("                      ARVORE SINTATICA ABSTRATA (AST)\n");
         printf("================================================================================\n");
-        /* printTree(ctx->ast_root, 0);
-        printf("================================================================================\n"); */
+        printTree(ctx->ast_root, 0);
+        printf("================================================================================\n");
 
         printTreeDOT(ctx->ast_root, "ast.dot");
 
         /* Gera código intermediário (três endereços) */
-        codeGen(ctx->ast_root);
+        if (codeGen(ctx->ast_root) != 0 ||
+            gerarAssemblyCustomizadoModo("codigo_intermediario.txt", "assembly_customizado.txt", ctx, so_exit) != 0 ||
+            (perfil_kernel ? gerarBinarioKernel("assembly_customizado.txt", binario)
+                       : perfil_so ? gerarBinarioSO("assembly_customizado.txt", binario)
+                       : gerarBinario("assembly_customizado.txt", binario)) != 0)
+            ctx->has_errors = 1;
     }
 
     /* Libera todos os escopos e simbolos */

@@ -50,6 +50,33 @@ Isso irá gerar o executável `cminus` (ou `cminus.exe` no Windows).
 
 ## Uso
 
+Para programas de usuário destinados ao SO FPGA, a opção opt-in
+`--so-exit` faz os retornos de `main` e o término normal de `main`
+chegarem a um epílogo com `syscall 4`:
+
+```bash
+./cminus --profile user --so-exit programa.cm
+```
+
+Sem essa opção, a geração histórica permanece ativa. `--so-exit` exige
+o perfil `user` (também padrão) e pressupõe execução em modo usuário no SO;
+os perfis `bios` e `kernel` ainda não geram código C-.
+
+Para os dois processos da configuração de teste 6D.3, a opção experimental
+`--data-slot p0` ou `--data-slot p1` seleciona regiões estáticas distintas
+de argumentos, variáveis e pilha, por exemplo:
+
+```bash
+./cminus --profile user --so-exit --data-slot p0 programa.cm
+```
+
+Os slots permitem até oito argumentos e 56 palavras de variáveis; vetores
+são rejeitados. Cada pilha tem 32 palavras e cresce para endereços menores.
+Não há verificação dinâmica de estouro nem isolamento pelo hardware: o uso
+dos slots só é seguro quando a profundidade das chamadas e os acessos dos
+programas e do kernel forem verificados. Consulte
+`etapa8b/etapa8b9/RELATORIO_ETAPA8B9.md` antes de integrar uma imagem.
+
 ### Analisar um arquivo
 
 ```bash
